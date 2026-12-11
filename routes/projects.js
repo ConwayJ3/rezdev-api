@@ -163,7 +163,7 @@ router.get('/groups', requireAuth, async (req, res) => {
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
         project_id,
-        projects(id, name, status)
+        projects(id, name, status, phases(status, progress, days))
       )
     `)
     .eq('company_id', req.companyId)
@@ -193,6 +193,35 @@ async function groupInCompany(groupId, companyId){
     .eq('id', groupId).eq('company_id', companyId).maybeSingle();
   return !!data;
 }
+
+// DELETE /projects/groups/:groupId - remove an empty lot group
+//
+// Refuses while the group still has lots. Deleting a subdivision should take
+// as many deliberate steps as it took to build one, and `deleteGroup()` in the
+// dashboard has only ever edited localStorage - it would report success and
+// change nothing on the server.
+//
+// Build phases go with the group: build_phases.group_id is ON DELETE CASCADE,
+// and a build phase without its group means nothing.
+router.delete('/groups/:groupId', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { data: members, error: memErr } = await supabaseAdmin
+      .from('lot_group_members').select('id').eq('group_id', req.params.groupId);
+    if(memErr) return res.status(400).json({ error: memErr.message });
+    if((members||[]).length){
+      return res.status(409).json({
+        error: 'This group still has ' + members.length + ' lot(s). Remove them first.'
+      });
+    }
+    const { error } = await supabaseAdmin
+      .from('lot_groups').delete().eq('id', req.params.groupId);
+    if(error) return res.status(400).json({ error: error.message });
+    res.json({ success: true });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
 
 // GET /projects/groups/:groupId/build-phases
 router.get('/groups/:groupId/build-phases', requireAuth, async (req, res) => {
