@@ -158,8 +158,10 @@ router.get('/groups', requireAuth, async (req, res) => {
     .from('lot_groups')
     .select(`
       id, name, area, client, budget_per_lot, created_at,
+      build_phases(id, name, sort_order, planned_start, planned_end, status, notes),
       lot_group_members(
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
+        build_phase_id,
         project_id,
         projects(id, name, status)
       )
@@ -169,6 +171,146 @@ router.get('/groups', requireAuth, async (req, res) => {
 
   if(error) return res.status(400).json({ error: error.message });
   res.json(data);
+});
+
+// ===========================================================================
+// BUILD PHASES
+//
+// A build phase is a set of LOTS released together - Phase 1 is lots 1-10.
+// NOT the same thing as `phases`, which is construction stages (framing,
+// roofing) inside one project. Two concepts, two names, on purpose.
+//
+// These routes are declared here, after GET /groups and before GET /:id.
+// Express matches in declaration order, so anything after /:id would have
+// the literal "groups" captured as an id instead.
+// ===========================================================================
+
+// Every build-phase route confirms the group belongs to the caller's company.
+// The older group routes don't (F3/F4) - not fixed here, not repeated either.
+async function groupInCompany(groupId, companyId){
+  const { data } = await supabaseAdmin
+    .from('lot_groups').select('id')
+    .eq('id', groupId).eq('company_id', companyId).maybeSingle();
+  return !!data;
+}
+
+// GET /projects/groups/:groupId/build-phases
+router.get('/groups/:groupId/build-phases', requireAuth, async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { data, error } = await supabaseAdmin
+      .from('build_phases').select('*')
+      .eq('group_id', req.params.groupId)
+      .order('sort_order', { ascending: true });
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// POST /projects/groups/:groupId/build-phases
+router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { name, planned_start, planned_end, status, notes } = req.body;
+    if(!name) return res.status(400).json({ error: 'Build phase name is required' });
+
+    const { data: existing } = await supabaseAdmin
+      .from('build_phases').select('sort_order').eq('group_id', req.params.groupId);
+    const nextSort = (existing||[]).reduce((m,x)=>Math.max(m, x.sort_order||0), -1) + 1;
+
+    const { data, error } = await supabaseAdmin
+      .from('build_phases')
+      .insert({
+        group_id:      req.params.groupId,
+        name:          name,
+        sort_order:    nextSort,
+        planned_start: planned_start || null,
+        planned_end:   planned_end   || null,
+        status:        status || 'planning',
+        notes:         notes  || null,
+      })
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.status(201).json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /projects/groups/:groupId/build-phases/:id
+router.put('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    // planned_start / planned_end are a BASELINE. They are set deliberately and
+    // do NOT track actual dates - the gap between them and the lots' real dates
+    // is the slip, which is the whole point of the Gantt.
+    const allowed = ['name','sort_order','planned_start','planned_end','status','notes'];
+    const updates = {};
+    for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
+    if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    const { data, error } = await supabaseAdmin
+      .from('build_phases').update(updates)
+      .eq('id', req.params.id)
+      .eq('group_id', req.params.groupId)
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /projects/groups/:groupId/build-phases/:id
+// Lots are UNASSIGNED, never deleted: build_phase_id is ON DELETE SET NULL.
+router.delete('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { error } = await supabaseAdmin
+      .from('build_phases').delete()
+      .eq('id', req.params.id)
+      .eq('group_id', req.params.groupId);
+    if(error) return res.status(400).json({ error: error.message });
+    res.json({ success: true });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /projects/groups/:groupId/lots/:memberId - update one lot row
+//
+// Keyed by lot_group_members.id, NOT project_id. The DELETE route further down
+// is keyed by project_id, which only works while every lot has a project. An
+// unstarted lot does not, and that is the point of this work.
+router.put('/groups/:groupId/lots/:memberId', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const allowed = ['build_phase_id','lot_name','lot_number','address','budget','sort_order','status'];
+    const updates = {};
+    for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
+    if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    // A lot may only be assigned to a build phase in its OWN group.
+    if(updates.build_phase_id){
+      const { data: bp } = await supabaseAdmin
+        .from('build_phases').select('id')
+        .eq('id', updates.build_phase_id)
+        .eq('group_id', req.params.groupId).maybeSingle();
+      if(!bp) return res.status(400).json({ error: 'That build phase is not in this group' });
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from('lot_group_members').update(updates)
+      .eq('id', req.params.memberId)
+      .eq('group_id', req.params.groupId)
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
 });
 
 // POST /projects/groups — create a new lot group
