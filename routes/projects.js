@@ -163,7 +163,7 @@ router.get('/groups', requireAuth, async (req, res) => {
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
         project_id,
-        projects(id, project_key, name, address, status, phases(name, sort_order, status, progress, days))
+        projects(id, project_key, name, address, status, schedule_start_date, phases(name, sort_order, status, progress, days))
       )
     `)
     .eq('company_id', req.companyId)
