@@ -163,7 +163,7 @@ router.get('/groups', requireAuth, async (req, res) => {
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
         project_id,
-        projects(id, project_key, name, address, status, phases(status, progress, days))
+        projects(id, project_key, name, address, status, phases(name, sort_order, status, progress, days))
       )
     `)
     .eq('company_id', req.companyId)
@@ -192,6 +192,53 @@ async function groupInCompany(groupId, companyId){
     .from('lot_groups').select('id')
     .eq('id', groupId).eq('company_id', companyId).maybeSingle();
   return !!data;
+}
+
+// Scheduling rules on a build phase. Returns an error STRING, or null when
+// the rules are sound.
+//
+// The cycle check matters more than it looks: Phase 2 depending on Phase 3
+// depending on Phase 2 would make the chart's date resolution recurse
+// forever, and the symptom would be a hung browser rather than anything that
+// points at bad data.
+const BUILD_PHASE_START_MODES = ['fixed','offset','milestone'];
+
+async function validateSchedule(groupId, selfId, body){
+  if(body.start_mode !== undefined && body.start_mode !== null){
+    if(BUILD_PHASE_START_MODES.indexOf(body.start_mode) < 0){
+      return 'start_mode must be one of: ' + BUILD_PHASE_START_MODES.join(', ');
+    }
+  }
+  if(body.lot_stagger_days !== undefined && body.lot_stagger_days !== null){
+    const n = Number(body.lot_stagger_days);
+    if(!isFinite(n) || n < 0) return 'lot_stagger_days must be zero or more';
+  }
+  if(body.offset_days !== undefined && body.offset_days !== null){
+    const n = Number(body.offset_days);
+    if(!isFinite(n)) return 'offset_days must be a number';
+  }
+
+  const dep = body.depends_on_id;
+  if(!dep) return null;
+  if(selfId && dep === selfId) return 'A build phase cannot depend on itself';
+
+  const { data: all } = await supabaseAdmin
+    .from('build_phases').select('id, depends_on_id').eq('group_id', groupId);
+  const rows = all || [];
+  if(!rows.some(function(r){ return r.id === dep; })){
+    return 'That build phase is not in this group';
+  }
+
+  // Walk the chain from the proposed parent. If we arrive back at this phase,
+  // the edge would close a loop.
+  const byId = {};
+  rows.forEach(function(r){ byId[r.id] = r; });
+  let cur = byId[dep], hops = 0;
+  while(cur && hops++ < 500){
+    if(selfId && cur.id === selfId) return 'That would create a loop of build phases depending on each other';
+    cur = cur.depends_on_id ? byId[cur.depends_on_id] : null;
+  }
+  return null;
 }
 
 // DELETE /projects/groups/:groupId - remove an empty lot group
@@ -244,8 +291,13 @@ router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','b
     if(!await groupInCompany(req.params.groupId, req.companyId)){
       return res.status(404).json({ error: 'Group not found' });
     }
-    const { name, planned_start, planned_end, status, notes } = req.body;
+    const { name, planned_start, planned_end, status, notes,
+            start_mode, depends_on_id, offset_days, trigger_phase_name,
+            lot_stagger_days } = req.body;
     if(!name) return res.status(400).json({ error: 'Build phase name is required' });
+
+    const schedErr = await validateSchedule(req.params.groupId, null, req.body);
+    if(schedErr) return res.status(400).json({ error: schedErr });
 
     const { data: existing } = await supabaseAdmin
       .from('build_phases').select('sort_order').eq('group_id', req.params.groupId);
@@ -261,6 +313,11 @@ router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','b
         planned_end:   planned_end   || null,
         status:        status || 'planning',
         notes:         notes  || null,
+        start_mode:        start_mode || 'fixed',
+        depends_on_id:     depends_on_id || null,
+        offset_days:       (offset_days === 0 || offset_days) ? offset_days : null,
+        trigger_phase_name: trigger_phase_name || null,
+        lot_stagger_days:  (lot_stagger_days === 0 || lot_stagger_days) ? lot_stagger_days : 0,
       })
       .select().single();
     if(error) return res.status(400).json({ error: error.message });
@@ -277,10 +334,15 @@ router.put('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner'
     // planned_start / planned_end are a BASELINE. They are set deliberately and
     // do NOT track actual dates - the gap between them and the lots' real dates
     // is the slip, which is the whole point of the Gantt.
-    const allowed = ['name','sort_order','planned_start','planned_end','status','notes'];
+    const allowed = ['name','sort_order','planned_start','planned_end','status','notes',
+                     'start_mode','depends_on_id','offset_days','trigger_phase_name',
+                     'lot_stagger_days'];
     const updates = {};
     for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
     if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    const schedErr = await validateSchedule(req.params.groupId, req.params.id, req.body);
+    if(schedErr) return res.status(400).json({ error: schedErr });
 
     const { data, error } = await supabaseAdmin
       .from('build_phases').update(updates)
