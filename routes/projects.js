@@ -2,6 +2,8 @@ const express = require('express');
 const router  = express.Router();
 const { supabaseAdmin } = require('../lib/supabase');
 const { requireAuth, requireRole, requireProjectAccess } = require('../middleware/auth');
+const { calendarFromSettings } = require('../lib/workdays');
+const { computePhaseDates } = require('../lib/phaseDates');
 
 // GET /projects — list all projects for this company
 router.get('/', requireAuth, async (req, res) => {
@@ -163,13 +165,59 @@ router.get('/groups', requireAuth, async (req, res) => {
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
         project_id,
-        projects(id, project_key, name, address, status, schedule_start_date, phases(name, sort_order, status, progress, days))
+        projects(id, project_key, name, address, status, schedule_start_date, phases(id, name, sort_order, status, progress, days, color, simultaneous))
       )
     `)
     .eq('company_id', req.companyId)
     .order('created_at', { ascending: false });
 
   if(error) return res.status(400).json({ error: error.message });
+
+  // Date every lot's construction phases the way the project page does, so the
+  // Gantt can draw a real schedule per lot instead of one flat bar. Two extra
+  // queries in total - the company calendar and the delay log - however many
+  // lots the developments hold.
+  try {
+    const projectIds = [];
+    (data || []).forEach(function(g){
+      (g.lot_group_members || []).forEach(function(m){
+        if(m.projects && m.projects.id) projectIds.push(m.projects.id);
+      });
+    });
+
+    if(projectIds.length){
+      const { data: co } = await supabaseAdmin
+        .from('companies').select('settings').eq('id', req.companyId).maybeSingle();
+      const calendar = calendarFromSettings(co && co.settings);
+
+      // Logged delays lengthen a phase, and the project page already shows
+      // that. Leaving them out here would put the chart a week ahead of the job.
+      const delaysBy = {};
+      const { data: logged } = await supabaseAdmin
+        .from('delay_log').select('project_id, phase_id, days_delayed')
+        .in('project_id', projectIds);
+      (logged || []).forEach(function(d){
+        if(!d.project_id || !d.phase_id) return;
+        if(!delaysBy[d.project_id]) delaysBy[d.project_id] = {};
+        delaysBy[d.project_id][d.phase_id] =
+          (delaysBy[d.project_id][d.phase_id] || 0) + (parseInt(d.days_delayed, 10) || 0);
+      });
+
+      (data || []).forEach(function(g){
+        (g.lot_group_members || []).forEach(function(m){
+          const proj = m.projects;
+          if(!proj || !Array.isArray(proj.phases) || !proj.phases.length) return;
+          proj.phases.sort(function(a, b){ return (a.sort_order || 0) - (b.sort_order || 0); });
+          proj.phases = computePhaseDates(
+            proj.phases, proj.schedule_start_date, calendar, delaysBy[proj.id] || {});
+        });
+      });
+    }
+  } catch(e){
+    // A chart without per-phase dates is the old behaviour, not an outage.
+    console.warn('[Groups] phase date pass failed:', e && e.message);
+  }
+
   res.json(data);
 });
 
