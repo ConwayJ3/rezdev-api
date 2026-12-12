@@ -158,7 +158,7 @@ router.get('/groups', requireAuth, async (req, res) => {
     .from('lot_groups')
     .select(`
       id, name, area, client, budget_per_lot, created_at,
-      build_phases(id, name, sort_order, planned_start, planned_end, status, notes),
+      build_phases(id, name, sort_order, planned_start, planned_end, status, notes, start_mode, depends_on_id, offset_days, trigger_phase_name, lot_stagger_days),
       lot_group_members(
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
