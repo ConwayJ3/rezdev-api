@@ -100,6 +100,75 @@ router.post('/', requireAuth, requireRole('owner','builder','pm'), requireProjec
 // Status is derived in one place so the browser and the API cannot disagree.
 const { applyDerivedStatus, syncProjectStatus } = require('../lib/phaseStatus');
 
+// PUT /projects/:projectId/phases/replace - swap the whole list in one request.
+// Declared BEFORE '/:id' on purpose: Express matches in declaration order, and
+// below it the word "replace" would be read as a phase id.
+//
+// This exists because doing it from the browser cost ~52 requests per project
+// (read, 25 deletes, re-read, 25 creates), which exhausted the rate limiter
+// partway through setting up a multi-lot development.
+router.put('/replace', requireAuth, requireRole('owner','builder','pm'), requireProjectAccess, async (req, res) => {
+  const { phases } = req.body;
+  if(!Array.isArray(phases)) return res.status(400).json({ error: 'phases array required' });
+  if(phases.length > 200)    return res.status(400).json({ error: 'too many phases (max 200)' });
+
+  const rows = phases.map((p, i) => ({
+    project_id:      req.params.projectId,
+    name:            String(p.name == null ? '' : p.name).trim().slice(0, 200),
+    status:          p.status || 'pending',
+    start_date:      p.start_date || null,
+    end_date:        p.end_date || null,
+    notes:           p.notes || null,
+    sort_order:      Number.isFinite(Number(p.sort_order)) ? Number(p.sort_order) : i,
+    tasks:           Array.isArray(p.tasks) ? p.tasks : [],
+    completed_tasks: Array.isArray(p.completed_tasks) ? p.completed_tasks : [],
+    progress:        Number(p.progress) || 0,
+    days:            Number(p.days) || 7,
+    color:           p.color || '#128995',
+    simultaneous:    !!p.simultaneous,
+    assignee:        p.assignee || '',
+    contractor:      p.contractor || '',
+  }));
+  if(rows.some(r => !r.name)) return res.status(400).json({ error: 'every phase needs a name' });
+
+  // Keep the current rows in hand. The delete and the insert are two separate
+  // statements, so if the insert fails this is the only way back.
+  const { data: previous, error: readErr } = await supabaseAdmin
+    .from('phases').select('*').eq('project_id', req.params.projectId);
+  if(readErr) return res.status(400).json({ error: readErr.message });
+
+  const { error: delErr } = await supabaseAdmin
+    .from('phases').delete().eq('project_id', req.params.projectId);
+  if(delErr) return res.status(400).json({ error: delErr.message });
+
+  if(!rows.length){
+    syncProjectStatus(req.params.projectId).catch(function(){});
+    return res.json([]);
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('phases').insert(rows).select().order('sort_order');
+
+  if(error){
+    // Put the old schedule back, ids and all, so anything keyed to a phase id
+    // still points at something real.
+    if(previous && previous.length){
+      const { error: backErr } = await supabaseAdmin.from('phases').insert(previous);
+      if(backErr){
+        console.error('[Phases] replace failed AND restore failed for project',
+          req.params.projectId, backErr.message);
+        return res.status(500).json({
+          error: 'Could not save the phases, and the previous ones could not be put back. ' +
+                 'Nothing was written in their place - reload before editing this schedule.' });
+      }
+    }
+    return res.status(400).json({ error: error.message });
+  }
+
+  syncProjectStatus(req.params.projectId).catch(function(){});
+  res.json(data);
+});
+
 // PUT /projects/:projectId/phases/:id
 router.put('/:id', requireAuth, requireRole('owner','builder','pm'), requireProjectAccess, async (req, res) => {
   // PRESENCE, not value, decides who owns status on this request. The builder's
