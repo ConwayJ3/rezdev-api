@@ -2316,17 +2316,44 @@ leadRouter.put('/', requireAuth, requireRole('owner','builder','pm'), async (req
     for(let i = 0; i < items.length; i++){
       const it = items[i] || {};
       const name = String(it.name == null ? '' : it.name).trim().slice(0, 160);
+      if(!name) return res.status(400).json({ error: 'every item needs a name' });
+
+      // 'stage' waits on a construction stage inside a lot; 'phase' waits on
+      // the build phase itself. A phase target has no stage, so stage_name is
+      // nullable in the table and must not be demanded here.
+      const kind = (it.target_kind === 'phase') ? 'phase' : 'stage';
       const stage = String(it.stage_name == null ? '' : it.stage_name).trim().slice(0, 160);
-      if(!name)  return res.status(400).json({ error: 'every item needs a name' });
-      if(!stage) return res.status(400).json({ error: '"' + name + '" needs the stage it feeds' });
+      if(kind === 'stage' && !stage){
+        return res.status(400).json({ error: '"' + name + '" needs the stage it feeds' });
+      }
+
       const days = Number(it.lead_days);
       if(!Number.isFinite(days) || days < 0 || days > 1095){
         return res.status(400).json({ error: '"' + name + '" needs a lead time between 0 and 1095 days' });
       }
+
+      // Empty means "every build phase, as its own order". A non-empty list is
+      // ONE order covering exactly those phases - the container case.
+      let phaseIds = [];
+      if(it.phase_ids != null){
+        if(!Array.isArray(it.phase_ids)){
+          return res.status(400).json({ error: '"' + name + '" has a bad phase list' });
+        }
+        if(it.phase_ids.length > 50){
+          return res.status(400).json({ error: '"' + name + '" covers too many phases (max 50)' });
+        }
+        phaseIds = it.phase_ids
+          .map(x => String(x == null ? '' : x).trim())
+          .filter(x => x && x.length <= 64);
+        phaseIds = phaseIds.filter((x, n) => phaseIds.indexOf(x) === n);
+      }
+
       rows.push({
         company_id: req.companyId,
         name: name,
-        stage_name: stage,
+        target_kind: kind,
+        stage_name: kind === 'stage' ? stage : null,
+        phase_ids: phaseIds,
         lead_days: Math.round(days),
         vendor: it.vendor ? String(it.vendor).trim().slice(0, 160) : null,
         sort_order: i,
