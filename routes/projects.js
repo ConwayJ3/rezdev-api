@@ -263,6 +263,56 @@ router.get('/groups', requireAuth, async (req, res) => {
     console.warn('[Groups] phase date pass failed:', e && e.message);
   }
 
+  // Who is actually linked to these lots.
+  //
+  // lot_groups.client is a display copy written at assign time. project_clients
+  // is what really decides who can open the portal, so report that instead of
+  // trusting the copy - a builder page that disagrees with who can log in is
+  // worse than one that shows nothing. The copy is still used as a fallback for
+  // developments whose client was named before anyone was linked.
+  //
+  // Scoped to the lots already in `data`, which for a client role has been cut
+  // down to their own, so this adds nothing they could not see.
+  try {
+    const linkIds = [];
+    (data || []).forEach(function(g){
+      (g.lot_group_members || []).forEach(function(m){
+        if(m.project_id) linkIds.push(m.project_id);
+      });
+    });
+    if(linkIds.length){
+      const { data: links, error: linkErr } = await supabaseAdmin
+        .from('project_clients').select('project_id, client_name, email').in('project_id', linkIds);
+      if(linkErr){
+        console.warn('[Groups] client link pass failed:', linkErr.message);
+      } else {
+        const byProject = {};
+        (links || []).forEach(function(l){
+          if(!l.project_id) return;
+          (byProject[l.project_id] = byProject[l.project_id] || []).push(l);
+        });
+        (data || []).forEach(function(g){
+          const seen = {}, names = [];
+          (g.lot_group_members || []).forEach(function(m){
+            (byProject[m.project_id] || []).forEach(function(l){
+              const nm = String(l.client_name || '').trim();
+              if(!nm) return;
+              const key = String(l.email || '').trim().toLowerCase() + '|' + nm;
+              if(seen[key]) return;
+              seen[key] = true;
+              names.push({ name: nm, email: l.email || null });
+            });
+          });
+          g.clients = names;
+          // The page shows group.client. Make that the truth.
+          if(names.length) g.client = names.map(function(n){ return n.name; }).join(', ');
+        });
+      }
+    }
+  } catch(e){
+    console.warn('[Groups] client link pass failed:', e && e.message);
+  }
+
   res.json(data);
 });
 
@@ -635,24 +685,46 @@ router.post('/groups/:groupId/client', requireAuth, requireRole('owner','builder
         ? String(r.email || '').trim().toLowerCase() === mail
         : (!String(r.email || '').trim() && String(r.client_name || '').trim() === name));
 
+      // .select() makes the write report the rows it actually changed. Without
+      // it, an update matching nothing comes back clean and a save that did
+      // nothing looks exactly like one that worked.
       if(hit){
-        const { error: upErr } = await supabaseAdmin.from('project_clients')
-          .update({ client_name: name, email: mail, phone: tel, user_id: userId }).eq('id', hit.id);
+        const { data: upRows, error: upErr } = await supabaseAdmin.from('project_clients')
+          .update({ client_name: name, email: mail, phone: tel, user_id: userId })
+          .eq('id', hit.id).select('id');
         if(upErr) return res.status(400).json({ error: 'Could not update the client on a lot: ' + upErr.message });
+        if(!upRows || !upRows.length){
+          return res.status(500).json({ error: 'The database accepted the client update on lot ' + pid +
+            ' but changed no row. The write is being blocked rather than failing.' });
+        }
       } else {
-        const { error: insErr } = await supabaseAdmin.from('project_clients')
-          .insert({ project_id: pid, client_name: name, email: mail, phone: tel, user_id: userId });
+        const { data: insRows, error: insErr } = await supabaseAdmin.from('project_clients')
+          .insert({ project_id: pid, client_name: name, email: mail, phone: tel, user_id: userId })
+          .select('id');
         if(insErr) return res.status(400).json({ error: 'Could not link the client to a lot: ' + insErr.message });
+        if(!insRows || !insRows.length){
+          return res.status(500).json({ error: 'The database accepted the client link on lot ' + pid +
+            ' but stored no row. The write is being blocked rather than failing.' });
+        }
       }
       linked++;
     }
 
-    // The name on the group is what the development page shows.
-    const { error: grpErr } = await supabaseAdmin
-      .from('lot_groups').update({ client: name }).eq('id', req.params.groupId);
-    if(grpErr) return res.status(400).json({ error: 'Could not save the client on the development: ' + grpErr.message });
+    // The display copy on the group. The page no longer depends on this - the
+    // read above reports the real links - so a failure here is logged and
+    // reported in the response rather than throwing the whole save away.
+    let copyNote = null;
+    const { data: grpRows, error: grpErr } = await supabaseAdmin
+      .from('lot_groups').update({ client: name }).eq('id', req.params.groupId).select('id, client');
+    if(grpErr){
+      copyNote = 'the name could not be saved on the development row: ' + grpErr.message;
+    } else if(!grpRows || !grpRows.length){
+      copyNote = 'no development row with id ' + req.params.groupId + ' was updated - ' +
+                 'either that id is not in lot_groups, or the write is being blocked';
+    }
+    if(copyNote) console.warn('[AssignClient]', copyNote);
 
-    res.json({ success: true, client: name, linked_projects: linked });
+    res.json({ success: true, client: name, linked_projects: linked, copy_warning: copyNote });
   } catch(e){
     res.status(500).json({ error: e.message });
   }
