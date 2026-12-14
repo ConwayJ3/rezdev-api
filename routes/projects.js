@@ -594,41 +594,68 @@ router.post('/groups', requireAuth, requireRole('owner','builder'), async (req, 
 
 // POST /projects/groups/:groupId/client — assign a client to an entire lot group (all member projects)
 router.post('/groups/:groupId/client', requireAuth, requireRole('owner','builder'), async (req, res) => {
-  const { client_name, email, phone } = req.body;
-  if(!client_name) return res.status(400).json({ error: 'Client name required' });
+  const name = String(req.body.client_name == null ? '' : req.body.client_name).trim();
+  if(!name) return res.status(400).json({ error: 'Client name required' });
 
-  // Look up the client user by email
-  let userId = null;
-  if(email){
-    const { data: userRow } = await supabaseAdmin
-      .from('users').select('id').eq('email', email).eq('role','client').maybeSingle();
-    userId = userRow ? userRow.id : null;
-  }
+  // Blank is not an email address and not a phone number. Storing '' makes the
+  // row impossible to find again, so an empty field becomes null.
+  const mail = String(req.body.email == null ? '' : req.body.email).trim().toLowerCase() || null;
+  const tel  = String(req.body.phone == null ? '' : req.body.phone).trim() || null;
 
-  // Get all member projects of this group
-  const { data: members, error: memErr } = await supabaseAdmin
-    .from('lot_group_members').select('project_id').eq('group_id', req.params.groupId);
-  if(memErr) return res.status(400).json({ error: memErr.message });
-
-  const projectIds = (members||[]).map(m => m.project_id).filter(Boolean);
-
-  // Link the client to every project in the group (dedup by email per project)
-  for(const pid of projectIds){
-    const { data: existing } = await supabaseAdmin
-      .from('project_clients').select('id').eq('project_id', pid).eq('email', email||'').maybeSingle();
-    if(existing){
-      await supabaseAdmin.from('project_clients')
-        .update({ client_name, phone, user_id: userId }).eq('id', existing.id);
-    } else {
-      await supabaseAdmin.from('project_clients')
-        .insert({ project_id: pid, client_name, email, phone, user_id: userId });
+  try {
+    // Match the client to a user account, if the email belongs to one. Not
+    // finding one is normal - the client may not have signed up yet.
+    let userId = null;
+    if(mail){
+      const { data: userRows, error: uErr } = await supabaseAdmin
+        .from('users').select('id').eq('email', mail).eq('role','client').limit(1);
+      if(uErr) return res.status(400).json({ error: 'Could not look up that email: ' + uErr.message });
+      userId = (userRows && userRows.length) ? userRows[0].id : null;
     }
+
+    const { data: members, error: memErr } = await supabaseAdmin
+      .from('lot_group_members').select('project_id').eq('group_id', req.params.groupId);
+    if(memErr) return res.status(400).json({ error: memErr.message });
+
+    const projectIds = [...new Set((members || []).map(m => m.project_id).filter(Boolean))];
+    if(!projectIds.length){
+      return res.status(400).json({ error: 'This development has no lots to link a client to yet.' });
+    }
+
+    // Link the client to every lot. Matching is done here rather than in the
+    // query because an existing row's email may be null OR '' depending on when
+    // it was written, and a blank email has to fall back to the name.
+    let linked = 0;
+    for(const pid of projectIds){
+      const { data: rows, error: findErr } = await supabaseAdmin
+        .from('project_clients').select('id, email, client_name').eq('project_id', pid);
+      if(findErr) return res.status(400).json({ error: 'Could not read the clients on a lot: ' + findErr.message });
+
+      const hit = (rows || []).find(r => mail
+        ? String(r.email || '').trim().toLowerCase() === mail
+        : (!String(r.email || '').trim() && String(r.client_name || '').trim() === name));
+
+      if(hit){
+        const { error: upErr } = await supabaseAdmin.from('project_clients')
+          .update({ client_name: name, email: mail, phone: tel, user_id: userId }).eq('id', hit.id);
+        if(upErr) return res.status(400).json({ error: 'Could not update the client on a lot: ' + upErr.message });
+      } else {
+        const { error: insErr } = await supabaseAdmin.from('project_clients')
+          .insert({ project_id: pid, client_name: name, email: mail, phone: tel, user_id: userId });
+        if(insErr) return res.status(400).json({ error: 'Could not link the client to a lot: ' + insErr.message });
+      }
+      linked++;
+    }
+
+    // The name on the group is what the development page shows.
+    const { error: grpErr } = await supabaseAdmin
+      .from('lot_groups').update({ client: name }).eq('id', req.params.groupId);
+    if(grpErr) return res.status(400).json({ error: 'Could not save the client on the development: ' + grpErr.message });
+
+    res.json({ success: true, client: name, linked_projects: linked });
+  } catch(e){
+    res.status(500).json({ error: e.message });
   }
-
-  // Store client name on the group for display
-  await supabaseAdmin.from('lot_groups').update({ client: client_name }).eq('id', req.params.groupId);
-
-  res.json({ success: true, linked_projects: projectIds.length });
 });
 
 // POST /projects/groups/:groupId/lots — add a new lot (project) to an existing group
