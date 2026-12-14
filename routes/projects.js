@@ -185,7 +185,7 @@ router.get('/groups', requireAuth, async (req, res) => {
     .from('lot_groups')
     .select(`
       id, name, area, client, budget_per_lot, created_at,
-      build_phases(id, name, sort_order, planned_start, planned_end, status, notes, start_mode, depends_on_id, offset_days, trigger_phase_name, lot_stagger_days),
+      build_phases(id, name, sort_order, planned_start, planned_end, status, notes, start_mode, depends_on_id, offset_days, trigger_phase_name, lot_stagger_days, kind, stages),
       lot_group_members(
         id, lot_name, lot_number, status, progress, budget, address, sort_order,
         build_phase_id,
@@ -295,6 +295,29 @@ async function groupInCompany(groupId, companyId){
 // forever, and the symptom would be a hung browser rather than anything that
 // points at bad data.
 const BUILD_PHASE_START_MODES = ['fixed','offset','milestone'];
+const BUILD_PHASE_KINDS = ['lots','prebuild'];
+
+// A pre-build phase carries its own stages instead of lots: platting, streets,
+// utilities, ordering. Kept as a plain list on the row rather than a table of
+// its own - there is one of these per development, not thousands, and the
+// chart only ever reads the whole list at once.
+function cleanStages(raw){
+  if(raw == null) return null;                 // not supplied: leave as-is
+  if(!Array.isArray(raw)) return 'stages must be a list';
+  if(raw.length > 60) return 'too many stages (max 60)';
+  const out = [];
+  for(const s of raw){
+    if(!s || typeof s !== 'object') return 'each stage must be an object';
+    const name = String(s.name == null ? '' : s.name).trim().slice(0, 120);
+    if(!name) return 'every stage needs a name';
+    const days = Number(s.days);
+    if(!Number.isFinite(days) || days < 0 || days > 3650){
+      return 'stage "' + name + '" needs a day count between 0 and 3650';
+    }
+    out.push({ name: name, days: Math.round(days), color: s.color || '#128995' });
+  }
+  return out;
+}
 
 async function validateSchedule(groupId, selfId, body){
   if(body.start_mode !== undefined && body.start_mode !== null){
@@ -386,8 +409,14 @@ router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','b
     }
     const { name, planned_start, planned_end, status, notes,
             start_mode, depends_on_id, offset_days, trigger_phase_name,
-            lot_stagger_days } = req.body;
+            lot_stagger_days, kind, stages } = req.body;
     if(!name) return res.status(400).json({ error: 'Build phase name is required' });
+
+    if(kind != null && BUILD_PHASE_KINDS.indexOf(kind) < 0){
+      return res.status(400).json({ error: 'kind must be one of: ' + BUILD_PHASE_KINDS.join(', ') });
+    }
+    const cleanedStages = cleanStages(stages);
+    if(typeof cleanedStages === 'string') return res.status(400).json({ error: cleanedStages });
 
     const schedErr = await validateSchedule(req.params.groupId, null, req.body);
     if(schedErr) return res.status(400).json({ error: schedErr });
@@ -402,6 +431,8 @@ router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','b
         group_id:      req.params.groupId,
         name:          name,
         sort_order:    nextSort,
+        kind:          kind || 'lots',
+        stages:        cleanedStages || [],
         planned_start: planned_start || null,
         planned_end:   planned_end   || null,
         status:        status || 'planning',
@@ -429,10 +460,19 @@ router.put('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner'
     // is the slip, which is the whole point of the Gantt.
     const allowed = ['name','sort_order','planned_start','planned_end','status','notes',
                      'start_mode','depends_on_id','offset_days','trigger_phase_name',
-                     'lot_stagger_days'];
+                     'lot_stagger_days','kind','stages'];
     const updates = {};
     for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
     if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    if('kind' in updates && BUILD_PHASE_KINDS.indexOf(updates.kind) < 0){
+      return res.status(400).json({ error: 'kind must be one of: ' + BUILD_PHASE_KINDS.join(', ') });
+    }
+    if('stages' in updates){
+      const st = cleanStages(updates.stages);
+      if(typeof st === 'string') return res.status(400).json({ error: st });
+      updates.stages = st || [];
+    }
 
     const schedErr = await validateSchedule(req.params.groupId, req.params.id, req.body);
     if(schedErr) return res.status(400).json({ error: schedErr });
