@@ -2286,4 +2286,81 @@ closingRouter.delete('/:id', requireAuth, requireRole('owner','builder','pm'), a
   res.json({ success: true });
 });
 
-module.exports = { coRouter, selRouter, ctrRouter, payRouter, wrnRouter, qcRouter, rfpRouter, pContractorRouter, lienRouter, publicRfpRouter, tmplRouter, gcDrawRouter, inspRouter, invRouter, delayRouter, closingRouter, pFileRouter, lenderDrawRouter, myRfpRouter };
+
+// LEAD ITEMS ───────────────────────────────────────────────────────────────
+// A company's long-lead materials: what it is, which construction stage needs
+// it, and how many CALENDAR days ahead it has to be ordered. The order date
+// itself is never stored - it is the stage's start date minus the lead time,
+// and the stage dates move, so storing it would just be something else to go
+// stale.
+const leadRouter = require('express').Router();
+
+leadRouter.get('/', requireAuth, async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin.from('lead_items')
+      .select('*').eq('company_id', req.companyId).order('sort_order');
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data || []);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// Replaces the whole list. The UI is a list editor, so this matches what the
+// user actually did, and it is one request instead of a dozen.
+leadRouter.put('/', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const { items } = req.body;
+    if(!Array.isArray(items)) return res.status(400).json({ error: 'items array required' });
+    if(items.length > 300)    return res.status(400).json({ error: 'too many items (max 300)' });
+
+    const rows = [];
+    for(let i = 0; i < items.length; i++){
+      const it = items[i] || {};
+      const name = String(it.name == null ? '' : it.name).trim().slice(0, 160);
+      const stage = String(it.stage_name == null ? '' : it.stage_name).trim().slice(0, 160);
+      if(!name)  return res.status(400).json({ error: 'every item needs a name' });
+      if(!stage) return res.status(400).json({ error: '"' + name + '" needs the stage it feeds' });
+      const days = Number(it.lead_days);
+      if(!Number.isFinite(days) || days < 0 || days > 1095){
+        return res.status(400).json({ error: '"' + name + '" needs a lead time between 0 and 1095 days' });
+      }
+      rows.push({
+        company_id: req.companyId,
+        name: name,
+        stage_name: stage,
+        lead_days: Math.round(days),
+        vendor: it.vendor ? String(it.vendor).trim().slice(0, 160) : null,
+        sort_order: i,
+      });
+    }
+
+    // Keep the old rows in hand: delete and insert are two statements, not one
+    // transaction, so this is the only way back if the insert fails.
+    const { data: previous } = await supabaseAdmin.from('lead_items')
+      .select('*').eq('company_id', req.companyId);
+
+    const { error: delErr } = await supabaseAdmin.from('lead_items')
+      .delete().eq('company_id', req.companyId);
+    if(delErr) return res.status(400).json({ error: delErr.message });
+
+    if(!rows.length) return res.json([]);
+
+    const { data, error } = await supabaseAdmin.from('lead_items')
+      .insert(rows).select().order('sort_order');
+    if(error){
+      if(previous && previous.length){
+        const { error: backErr } = await supabaseAdmin.from('lead_items').insert(previous);
+        if(backErr){
+          console.error('[LeadItems] replace failed AND restore failed for company',
+            req.companyId, backErr.message);
+          return res.status(500).json({
+            error: 'Could not save the list, and the previous one could not be put back. ' +
+                   'Reload before editing it again.' });
+        }
+      }
+      return res.status(400).json({ error: error.message });
+    }
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+module.exports = { leadRouter, coRouter, selRouter, ctrRouter, payRouter, wrnRouter, qcRouter, rfpRouter, pContractorRouter, lienRouter, publicRfpRouter, tmplRouter, gcDrawRouter, inspRouter, invRouter, delayRouter, closingRouter, pFileRouter, lenderDrawRouter, myRfpRouter };

@@ -100,6 +100,7 @@ app.use('/projects/:projectId/lien-waivers',  lienRouter);
 app.use('/rfps',                              myRfpRouter);
 app.use('/rfp',                               publicRfpRouter);
 app.use('/pm-templates',                      tmplRouter);
+app.use('/lead-items',                        leadRouter);
 app.use('/integrations/quickbooks',           require('./routes/quickbooks'));
 app.use('/drive',                             require('./routes/drive'));
 app.use('/projects/:projectId/gc-draws',      gcDrawRouter);
