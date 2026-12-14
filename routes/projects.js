@@ -156,7 +156,32 @@ router.get('/', requireAuth, async (req, res) => {
 
 // GET /projects/groups — lot groups with members
 router.get('/groups', requireAuth, async (req, res) => {
-  const { data, error } = await req.db
+  // Role scope. Company-scoped is not enough: without this, any signed-in
+  // member of the company who hits this URL gets every development in it,
+  // budgets included. The builder pages being the only callers is not a
+  // control - the URL is the boundary.
+  const role = req.userRole || (req.user && req.user.role);
+
+  // A sub's work reaches them through the project routes; a development
+  // overview is not theirs.
+  if(role === 'contractor') return res.json([]);
+
+  // null means no restriction (owner / builder).
+  let allowedProjectIds = null;
+  if(role === 'client' || role === 'pm'){
+    const linkTable = role === 'client' ? 'project_clients' : 'pm_assignments';
+    const { data: links, error: linkErr } = await supabaseAdmin
+      .from(linkTable).select('project_id').eq('user_id', req.userId);
+    if(linkErr) return res.status(400).json({ error: linkErr.message });
+    allowedProjectIds = new Set((links || []).map(l => l.project_id).filter(Boolean));
+    if(!allowedProjectIds.size) return res.json([]);
+  }
+
+  // A client's own profile may not carry the builder's company_id, so scoping
+  // their read by company could return nothing at all. For those roles the
+  // link tables above are the authority instead, and the filter below is
+  // strict: a group survives only if it holds a project they are on.
+  let q = (allowedProjectIds ? supabaseAdmin : req.db)
     .from('lot_groups')
     .select(`
       id, name, area, client, budget_per_lot, created_at,
@@ -168,10 +193,30 @@ router.get('/groups', requireAuth, async (req, res) => {
         projects(id, project_key, name, address, status, schedule_start_date, phases(id, name, sort_order, status, progress, days, color, simultaneous))
       )
     `)
-    .eq('company_id', req.companyId)
-    .order('created_at', { ascending: false });
+  if(!allowedProjectIds) q = q.eq('company_id', req.companyId);
+  let { data, error } = await q.order('created_at', { ascending: false });
 
   if(error) return res.status(400).json({ error: error.message });
+
+  // Narrow what came back to the lots this person is actually on, and drop any
+  // group left with none. Done here rather than in the query because the join
+  // is already fetched and these lists are small - a company has developments,
+  // not thousands of them.
+  if(allowedProjectIds){
+    data = (data || []).map(g => {
+      const members = (g.lot_group_members || [])
+        .filter(m => m.project_id && allowedProjectIds.has(m.project_id));
+      if(!members.length) return null;
+      const phaseIds = new Set(members.map(m => m.build_phase_id).filter(Boolean));
+      return Object.assign({}, g, {
+        lot_group_members: members,
+        build_phases: (g.build_phases || []).filter(p => phaseIds.has(p.id)),
+        // What the builder prices a lot at is not one lot owner's business.
+        budget_per_lot: role === 'client' ? null : g.budget_per_lot,
+      });
+    }).filter(Boolean);
+    if(!data.length) return res.json([]);
+  }
 
   // Date every lot's construction phases the way the project page does, so the
   // Gantt can draw a real schedule per lot instead of one flat bar. Two extra
