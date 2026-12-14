@@ -730,6 +730,115 @@ router.post('/groups/:groupId/client', requireAuth, requireRole('owner','builder
   }
 });
 
+// GET /projects/groups/:groupId/budget-rollup — every lot's budget, in one call
+//
+// Four queries no matter how many lots. The arithmetic matches the client
+// portal's per-lot tracker exactly; if these two ever disagree, the formula
+// below and the one in client-portal.html have drifted and one of them is
+// wrong.
+router.get('/groups/:groupId/budget-rollup', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!(await groupInCompany(req.params.groupId, req.companyId))){
+      return res.status(404).json({ error: 'Development not found' });
+    }
+
+    const { data: members, error: memErr } = await supabaseAdmin
+      .from('lot_group_members')
+      .select('project_id, lot_name, lot_number, sort_order, budget')
+      .eq('group_id', req.params.groupId);
+    if(memErr) return res.status(400).json({ error: memErr.message });
+
+    const ids = (members || []).map(m => m.project_id).filter(Boolean);
+    if(!ids.length){
+      return res.json({ total_budget: 0, total_spent: 0, remaining: 0,
+                        lots: [], lots_with_budget: 0, lots_total: 0 });
+    }
+
+    const [cfgRes, secRes, txRes] = await Promise.all([
+      supabaseAdmin.from('budget_configs')
+        .select('project_id, living_sqft, finish_cost_sqft, contingency_pct, gc_fee_amount').in('project_id', ids),
+      supabaseAdmin.from('budget_sections')
+        .select('project_id, section_id, budget_items(budget_amount)').in('project_id', ids),
+      supabaseAdmin.from('transactions').select('project_id, amount').in('project_id', ids),
+    ]);
+    for(const r of [cfgRes, secRes, txRes]){
+      if(r.error) return res.status(400).json({ error: r.error.message });
+    }
+
+    const cfgBy = {};
+    (cfgRes.data || []).forEach(c => { cfgBy[c.project_id] = c; });
+
+    // project_id -> section_id -> dollar total of its items
+    const secBy = {};
+    (secRes.data || []).forEach(s => {
+      if(!s.project_id || !s.section_id) return;
+      const sum = (s.budget_items || [])
+        .reduce((t, it) => t + (parseFloat(it.budget_amount) || 0), 0);
+      if(!secBy[s.project_id]) secBy[s.project_id] = {};
+      secBy[s.project_id][s.section_id] = (secBy[s.project_id][s.section_id] || 0) + sum;
+    });
+
+    const spentBy = {};
+    (txRes.data || []).forEach(t => {
+      if(!t.project_id) return;
+      spentBy[t.project_id] = (spentBy[t.project_id] || 0) + (parseFloat(t.amount) || 0);
+    });
+
+    let totalBudget = 0, totalSpent = 0, withBudget = 0;
+
+    const lots = (members || [])
+      .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || (a.lot_number || 0) - (b.lot_number || 0))
+      .map(m => {
+        const pid = m.project_id;
+        const cfg = cfgBy[pid] || {};
+        const sec = secBy[pid] || {};
+        const dollars = id => sec[id] || 0;
+
+        const living = parseFloat(cfg.living_sqft) || 0;
+        const finish = parseFloat(cfg.finish_cost_sqft) || 0;
+        // Selections are whatever the finish allowance leaves after the three
+        // hard-cost sections, never below zero.
+        const selPool = Math.max(0, living * finish - dollars('meps') - dollars('struct') - dollars('site'));
+
+        const catsTotal = dollars('soft') + dollars('site') + dollars('meps') + dollars('struct') + selPool;
+        const contAmt = catsTotal * ((parseFloat(cfg.contingency_pct) || 0) / 100);
+        const feeAmt = parseFloat(cfg.gc_fee_amount) || 0;
+
+        const budget = catsTotal + contAmt + feeAmt;
+        const spent = spentBy[pid] || 0;
+
+        // A lot with no budget set is reported as such rather than as zero, so
+        // the page can say how much of the development is actually costed.
+        const configured = !!cfgBy[pid] && budget > 0;
+        if(configured) withBudget++;
+
+        totalBudget += budget;
+        totalSpent += spent;
+
+        return {
+          project_id: pid,
+          lot_name: m.lot_name || ('Lot ' + (m.lot_number || '')),
+          lot_number: m.lot_number || null,
+          budget: Math.round(budget * 100) / 100,
+          spent: Math.round(spent * 100) / 100,
+          remaining: Math.round((budget - spent) * 100) / 100,
+          configured: configured,
+        };
+      });
+
+    res.json({
+      total_budget: Math.round(totalBudget * 100) / 100,
+      total_spent:  Math.round(totalSpent * 100) / 100,
+      remaining:    Math.round((totalBudget - totalSpent) * 100) / 100,
+      lots_with_budget: withBudget,
+      lots_total: lots.length,
+      lots: lots,
+    });
+  } catch(e){
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // POST /projects/groups/:groupId/lots — add a new lot (project) to an existing group
 router.post('/groups/:groupId/lots', requireAuth, requireRole('owner','builder'), async (req, res) => {
   const gid = req.params.groupId;
