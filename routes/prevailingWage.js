@@ -47,6 +47,98 @@ router.get('/', requireAuth, requireRole('owner','builder','pm'), async (req, re
   } catch(e){ res.status(500).json({ error: e.message }); }
 });
 
+// ---------------------------------------------------------------------------
+// Coverage: which work is subject to a determination.
+//
+// Declared BEFORE the '/:id' routes on purpose. Express matches in the order
+// routes are declared and '/:id' matches any single segment, so '/coverage'
+// would be read as a determination id called "coverage" if it came second.
+// ---------------------------------------------------------------------------
+
+function coverageScope(q){
+  const group_id   = q.group_id   ? String(q.group_id).trim()   : null;
+  const project_id = q.project_id ? String(q.project_id).trim() : null;
+  if(!!group_id === !!project_id) return null;   // exactly one, never both
+  return { group_id, project_id };
+}
+
+// GET /wage-determinations/coverage?group_id=… | ?project_id=…
+router.get('/coverage', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const scope = coverageScope(req.query);
+    if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
+
+    let q = supabaseAdmin.from('pw_coverage')
+      .select('*, wage_determinations(id, wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(id, title, base_rate, fringe_rate, sort_order))')
+      .eq('company_id', req.companyId);
+    q = scope.group_id ? q.eq('group_id', scope.group_id) : q.eq('project_id', scope.project_id);
+
+    const { data, error } = await q.maybeSingle();
+    if(error) return res.status(400).json({ error: error.message });
+    if(!data) return res.json(null);          // not covered is an answer, not an error
+
+    const wd = data.wage_determinations;
+    if(wd && Array.isArray(wd.wage_classifications)){
+      wd.wage_classifications.sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0));
+    }
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /wage-determinations/coverage — mark covered, or change the terms
+router.put('/coverage', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    const scope = coverageScope(req.body);
+    if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
+
+    const wdId = String(req.body.wd_id || '').trim();
+    if(!wdId) return res.status(400).json({ error: 'Pick a wage determination' });
+
+    // The determination has to be this company's, or coverage becomes a way to
+    // read another company's rates.
+    const { data: wd, error: wdErr } = await supabaseAdmin
+      .from('wage_determinations').select('id')
+      .eq('id', wdId).eq('company_id', req.companyId).maybeSingle();
+    if(wdErr) return res.status(400).json({ error: wdErr.message });
+    if(!wd)   return res.status(404).json({ error: 'Wage determination not found' });
+
+    const row = {
+      company_id:         req.companyId,
+      group_id:           scope.group_id,
+      project_id:         scope.project_id,
+      wd_id:              wdId,
+      agency_name:        String(req.body.agency_name || '').trim().slice(0, 200) || null,
+      funding_source:     String(req.body.funding_source || '').trim().slice(0, 200) || null,
+      requires_weekly_cp: req.body.requires_weekly_cp === false ? false : true,
+      cp_gate:            req.body.cp_gate === 'warn' ? 'warn' : 'block',
+      contract_date:      req.body.contract_date || null,
+    };
+
+    const onConflict = scope.group_id ? 'group_id' : 'project_id';
+    const { data, error } = await supabaseAdmin
+      .from('pw_coverage').upsert(row, { onConflict }).select('*');
+    if(error) return res.status(400).json({ error: error.message });
+    if(!data || !data.length){
+      return res.status(500).json({ error: 'The coverage row was accepted but nothing was stored.' });
+    }
+    res.json(data[0]);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /wage-determinations/coverage?group_id=… — no longer covered
+router.delete('/coverage', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    const scope = coverageScope(req.query);
+    if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
+
+    let q = supabaseAdmin.from('pw_coverage').delete().eq('company_id', req.companyId);
+    q = scope.group_id ? q.eq('group_id', scope.group_id) : q.eq('project_id', scope.project_id);
+    const { error } = await q;
+    if(error) return res.status(400).json({ error: error.message });
+    res.json({ success: true });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
 // GET /wage-determinations/:id — one, with its full rate schedule
 router.get('/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
   try {

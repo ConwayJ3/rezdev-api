@@ -1297,6 +1297,52 @@ publicRfpRouter.get('/:token', async (req, res) => {
       if(url) agreement = { name: (tmpl.template_name || 'Contractor Agreement'), url };
     } catch(e){ /* no agreement configured */ }
 
+    // 1b. Prevailing wage, when this work is covered.
+    //
+    // A bidder has no login, so the payload carries the rate schedule the same
+    // way it carries the agreement above. Coverage may sit on the lot itself or
+    // on the development it belongs to; check both, lot first.
+    data.prevailing_wage = null;
+    try {
+      let { data: cov } = await supabaseAdmin
+        .from('pw_coverage')
+        .select('agency_name, requires_weekly_cp, wage_determinations(wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
+        .eq('project_id', data.project_id).maybeSingle();
+
+      if(!cov && data.project_id){
+        const { data: mem } = await supabaseAdmin
+          .from('lot_group_members').select('group_id').eq('project_id', data.project_id).maybeSingle();
+        if(mem && mem.group_id){
+          const r = await supabaseAdmin
+            .from('pw_coverage')
+            .select('agency_name, requires_weekly_cp, wage_determinations(wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
+            .eq('group_id', mem.group_id).maybeSingle();
+          cov = r.data;
+        }
+      }
+
+      if(cov && cov.wage_determinations){
+        const wd = cov.wage_determinations;
+        const rates = (wd.wage_classifications || [])
+          .slice()
+          .sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0))
+          .map(c => ({ title: c.title, base_rate: c.base_rate, fringe_rate: c.fringe_rate }));
+        data.prevailing_wage = {
+          wd_number:         wd.wd_number,
+          mod_number:        wd.mod_number,
+          construction_type: wd.construction_type,
+          lock_in_date:      wd.lock_in_date,
+          source_url:        wd.source_url,
+          agency_name:       cov.agency_name,
+          weekly_payroll:    cov.requires_weekly_cp !== false,
+          rates:             rates,
+        };
+      }
+    } catch(e){
+      // A bidder seeing no rate sheet is bad; a bidder seeing no RFP is worse.
+      console.warn('[RFP] prevailing wage lookup failed:', e && e.message);
+    }
+
     // 2. Project files shared with this RFP (signed URLs — bidders are unauthenticated)
     // SECURITY: only files the builder explicitly attached to THIS rfp are exposed.
     // An empty/absent attached_file_ids means expose nothing — never the whole project.
@@ -1411,9 +1457,41 @@ publicRfpRouter.post('/:token/bid', async (req, res) => {
       trade, trades, company_info, reference_contacts,
       year_established, employees, license_number, certifications,
       insurance_confirmed, agreement_accepted, estimate_files,
-      amount, timeframe, timeline_days, notes,
+      amount, timeframe, timeline_days, notes, pw_acknowledged,
     } = req.body;
     if(!contractor_name || !email) return res.status(400).json({ error: 'name and email required' });
+
+    // On covered work the acknowledgment is not optional. The whole point of
+    // showing a bidder the rates is that they price against them; a bid taken
+    // without that is a bid priced on the sub's current crew pay, and the
+    // difference surfaces mid-build as a change order.
+    let pwCovered = false;
+    try {
+      const { data: full } = await supabaseAdmin.from('rfps')
+        .select('project_id').eq('id', rfp.id).maybeSingle();
+      const pid = full && full.project_id;
+      if(pid){
+        const { data: c1 } = await supabaseAdmin.from('pw_coverage')
+          .select('id').eq('project_id', pid).maybeSingle();
+        if(c1) pwCovered = true;
+        else {
+          const { data: mem } = await supabaseAdmin.from('lot_group_members')
+            .select('group_id').eq('project_id', pid).maybeSingle();
+          if(mem && mem.group_id){
+            const { data: c2 } = await supabaseAdmin.from('pw_coverage')
+              .select('id').eq('group_id', mem.group_id).maybeSingle();
+            if(c2) pwCovered = true;
+          }
+        }
+      }
+    } catch(e){
+      console.warn('[RFP] coverage check failed on bid:', e && e.message);
+    }
+    if(pwCovered && pw_acknowledged !== true){
+      return res.status(400).json({
+        error: 'This job pays prevailing wages. Confirm your bid is priced at the posted rates for every worker before submitting.',
+      });
+    }
 
     const tradeList = Array.isArray(trades) ? trades : (trade ? [trade] : []);
     // References arrive as {name, phone} objects. Older submissions sent
@@ -1470,6 +1548,7 @@ publicRfpRouter.post('/:token/bid', async (req, res) => {
         reference_contacts:  refs,
         insurance_confirmed: !!insurance_confirmed,
         agreement_accepted:  !!agreement_accepted,
+        pw_acknowledged:     pw_acknowledged === true,
         estimate_files:      Array.isArray(estimate_files) ? estimate_files : [],
         amount,
         timeframe:           timeframe || null,
