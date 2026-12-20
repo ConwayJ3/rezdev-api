@@ -17,6 +17,7 @@ const messageRoutes     = require('./routes/messages');
 const fileRoutes        = require('./routes/files');
 const contractorRoutes  = require('./routes/contractors');
 const userRoutes        = require('./routes/users');
+const pwRoutes          = require('./routes/prevailingWage');
 const {
   coRouter, selRouter, ctrRouter, payRouter, wrnRouter, qcRouter, rfpRouter, pContractorRouter, lenderDrawRouter, pFileRouter, lienRouter, publicRfpRouter, myRfpRouter, tmplRouter, gcDrawRouter, inspRouter, invRouter, delayRouter, closingRouter, leadRouter
 } = require('./routes/projectRoutes');
@@ -119,6 +120,7 @@ app.use('/projects/:projectId/lender-draws',    lenderDrawRouter);
 // ── Top-level routes ──────────────────────────────────────────────
 app.use('/contractors', contractorRoutes);
 app.use('/contract-templates', contractTemplateRoutes);
+app.use('/wage-determinations', pwRoutes);
 app.use('/users',       userRoutes);
 app.use('/companies',   userRoutes);
 app.use('/projects/:projectId/rfps', rfpRouter);
