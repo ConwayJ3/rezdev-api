@@ -22,7 +22,6 @@ function cleanHeader(body){
     mod_number:        Math.max(0, parseInt(body.mod_number, 10) || 0),
     construction_type: TYPES.includes(t) ? t : 'residential',
     decision_date:     body.decision_date || null,
-    lock_in_date:      body.lock_in_date  || null,
     source_url:        String(body.source_url == null ? '' : body.source_url).trim().slice(0, 500) || null,
     active:            body.active === false ? false : true,
   };
@@ -69,7 +68,7 @@ router.get('/coverage', requireAuth, requireRole('owner','builder','pm'), async 
     if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
 
     let q = supabaseAdmin.from('pw_coverage')
-      .select('*, wage_determinations(id, wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(id, title, base_rate, fringe_rate, sort_order))')
+      .select('*, wage_determinations(id, wd_number, mod_number, construction_type, source_url, wage_classifications(id, title, base_rate, fringe_rate, sort_order))')
       .eq('company_id', req.companyId);
     q = scope.group_id ? q.eq('group_id', scope.group_id) : q.eq('project_id', scope.project_id);
 
@@ -112,6 +111,7 @@ router.put('/coverage', requireAuth, requireRole('owner','builder'), async (req,
       requires_weekly_cp: req.body.requires_weekly_cp === false ? false : true,
       cp_gate:            req.body.cp_gate === 'warn' ? 'warn' : 'block',
       contract_date:      req.body.contract_date || null,
+      lock_in_date:       req.body.lock_in_date  || null,
     };
 
     const onConflict = scope.group_id ? 'group_id' : 'project_id';

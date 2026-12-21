@@ -1306,7 +1306,7 @@ publicRfpRouter.get('/:token', async (req, res) => {
     try {
       let { data: cov } = await supabaseAdmin
         .from('pw_coverage')
-        .select('agency_name, requires_weekly_cp, wage_determinations(wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
+        .select('agency_name, requires_weekly_cp, lock_in_date, wage_determinations(wd_number, mod_number, construction_type, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
         .eq('project_id', data.project_id).maybeSingle();
 
       if(!cov && data.project_id){
@@ -1315,7 +1315,7 @@ publicRfpRouter.get('/:token', async (req, res) => {
         if(mem && mem.group_id){
           const r = await supabaseAdmin
             .from('pw_coverage')
-            .select('agency_name, requires_weekly_cp, wage_determinations(wd_number, mod_number, construction_type, lock_in_date, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
+            .select('agency_name, requires_weekly_cp, lock_in_date, wage_determinations(wd_number, mod_number, construction_type, source_url, wage_classifications(title, base_rate, fringe_rate, sort_order))')
             .eq('group_id', mem.group_id).maybeSingle();
           cov = r.data;
         }
@@ -1331,7 +1331,7 @@ publicRfpRouter.get('/:token', async (req, res) => {
           wd_number:         wd.wd_number,
           mod_number:        wd.mod_number,
           construction_type: wd.construction_type,
-          lock_in_date:      wd.lock_in_date,
+          lock_in_date:      cov.lock_in_date,
           source_url:        wd.source_url,
           agency_name:       cov.agency_name,
           weekly_payroll:    cov.requires_weekly_cp !== false,
