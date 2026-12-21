@@ -5,3 +5,6 @@ debug-login.js
 check-user.js
 fix-user.js
 setup-user.js
+
+# patch-script backups - never commit these
+*.bak*
