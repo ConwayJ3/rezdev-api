@@ -139,6 +139,154 @@ router.delete('/coverage', requireAuth, requireRole('owner','builder'), async (r
   } catch(e){ res.status(500).json({ error: e.message }); }
 });
 
+// ---------------------------------------------------------------------------
+// Crew roster: who each sub may put on this job.
+//
+// Declared before '/:id' for the same reason /coverage is - Express matches in
+// declaration order and '/:id' swallows any single literal segment.
+//
+// A roster entry is never deleted. Removing a worker stamps removed_at, so
+// "who was on site in March" stays answerable after they leave.
+// ---------------------------------------------------------------------------
+
+const CREW_SELECT =
+  'id, group_id, project_id, contractor_id, worker_name, worker_id_last4, ' +
+  'crew_label, preferred_language, default_classification_id, pay_basis, is_apprentice, ' +
+  'apprentice_program, added_at, removed_at, note, ' +
+  'contractors(id, company_name, trade), ' +
+  'wage_classifications(id, title, base_rate, fringe_rate)';
+
+function crewScope(q){
+  const group_id   = q.group_id   ? String(q.group_id).trim()   : null;
+  const project_id = q.project_id ? String(q.project_id).trim() : null;
+  if(!!group_id === !!project_id) return null;
+  return { group_id, project_id };
+}
+
+// GET /wage-determinations/crew?group_id=… [&include_removed=1]
+router.get('/crew', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const scope = crewScope(req.query);
+    if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
+
+    let q = supabaseAdmin.from('pw_crew').select(CREW_SELECT).eq('company_id', req.companyId);
+    q = scope.group_id ? q.eq('group_id', scope.group_id) : q.eq('project_id', scope.project_id);
+    if(req.query.include_removed !== '1') q = q.is('removed_at', null);
+
+    const { data, error } = await q
+      .order('crew_label', { ascending: true, nullsFirst: true })
+      .order('worker_name');
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data || []);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+function cleanWorker(body){
+  const lang  = String(body.preferred_language || 'en').toLowerCase();
+  const basis = String(body.pay_basis || 'hourly').toLowerCase();
+  const last4 = String(body.worker_id_last4 == null ? '' : body.worker_id_last4).trim();
+  return {
+    worker_name:        String(body.worker_name == null ? '' : body.worker_name).trim().slice(0, 160),
+    // Last four digits only. Anything longer is almost certainly a whole SSN
+    // being pasted in, and that must never land in this table.
+    worker_id_last4:    /^[0-9]{4}$/.test(last4) ? last4 : null,
+    crew_label:         String(body.crew_label || '').trim().slice(0, 80) || null,
+    preferred_language: ['en','es'].includes(lang) ? lang : 'en',
+    pay_basis:          ['hourly','salary','piece'].includes(basis) ? basis : 'hourly',
+    is_apprentice:      body.is_apprentice === true,
+    apprentice_program: String(body.apprentice_program || '').trim().slice(0, 200) || null,
+    default_classification_id: body.default_classification_id || null,
+    note:               String(body.note || '').trim().slice(0, 500) || null,
+    _last4_raw:         last4,
+  };
+}
+
+// POST /wage-determinations/crew
+router.post('/crew', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const scope = crewScope(req.body);
+    if(!scope) return res.status(400).json({ error: 'Pass exactly one of group_id or project_id' });
+
+    const w = cleanWorker(req.body);
+    if(!w.worker_name) return res.status(400).json({ error: 'A worker name is required' });
+    if(w._last4_raw && !w.worker_id_last4){
+      return res.status(400).json({
+        error: 'The ID field takes the LAST FOUR digits of the SSN only, nothing longer.',
+      });
+    }
+    delete w._last4_raw;
+
+    const contractorId = String(req.body.contractor_id || '').trim();
+    if(!contractorId) return res.status(400).json({ error: 'Pick the subcontractor this worker belongs to' });
+
+    const { data: sub, error: subErr } = await supabaseAdmin
+      .from('contractors').select('id').eq('id', contractorId)
+      .eq('company_id', req.companyId).maybeSingle();
+    if(subErr) return res.status(400).json({ error: subErr.message });
+    if(!sub)   return res.status(404).json({ error: 'Subcontractor not found' });
+
+    const row = Object.assign({}, w, {
+      company_id:    req.companyId,
+      group_id:      scope.group_id,
+      project_id:    scope.project_id,
+      contractor_id: contractorId,
+    });
+
+    const { data, error } = await supabaseAdmin
+      .from('pw_crew').insert(row).select(CREW_SELECT);
+    if(error){
+      if(/duplicate key|unique/i.test(error.message || '')){
+        return res.status(409).json({
+          error: '"' + row.worker_name + '" is already on that subcontractor\'s crew for this job.',
+        });
+      }
+      return res.status(400).json({ error: error.message });
+    }
+    if(!data || !data.length){
+      return res.status(500).json({ error: 'The worker was accepted but nothing was stored.' });
+    }
+    res.status(201).json(data[0]);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /wage-determinations/crew/:id
+router.put('/crew/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const w = cleanWorker(req.body);
+    if(!w.worker_name) return res.status(400).json({ error: 'A worker name is required' });
+    if(w._last4_raw && !w.worker_id_last4){
+      return res.status(400).json({
+        error: 'The ID field takes the LAST FOUR digits of the SSN only, nothing longer.',
+      });
+    }
+    delete w._last4_raw;
+
+    const { data, error } = await supabaseAdmin
+      .from('pw_crew').update(w)
+      .eq('id', req.params.id).eq('company_id', req.companyId)
+      .select(CREW_SELECT);
+    if(error) return res.status(400).json({ error: error.message });
+    if(!data || !data.length) return res.status(404).json({ error: 'Worker not found' });
+    res.json(data[0]);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /wage-determinations/crew/:id — takes them OFF the job, keeps the row.
+router.delete('/crew/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('pw_crew').update({ removed_at: new Date().toISOString() })
+      .eq('id', req.params.id).eq('company_id', req.companyId)
+      .is('removed_at', null)
+      .select('id');
+    if(error) return res.status(400).json({ error: error.message });
+    if(!data || !data.length){
+      return res.status(404).json({ error: 'Worker not found, or already off the crew' });
+    }
+    res.json({ success: true, removed: data[0].id });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
 // GET /wage-determinations/:id — one, with its full rate schedule
 router.get('/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
   try {

@@ -1,0 +1,641 @@
+const express = require('express');
+const router  = express.Router();
+const { supabaseAdmin } = require('../lib/supabase');
+const { requireAuth, requireRole, requireProjectAccess } = require('../middleware/auth');
+
+// GET /projects — list all projects for this company
+router.get('/', requireAuth, async (req, res) => {
+  try {
+    const role = req.user?.role;
+
+    // Contractor: only return projects they are assigned to
+    if(role === 'contractor'){
+      const { data: assignments } = await supabaseAdmin
+        .from('project_contractors')
+        .select('project_id')
+        .eq('user_id', req.userId);
+      const projectIds = (assignments||[]).map(a => a.project_id);
+      if(!projectIds.length) return res.json([]);
+      const { data, error } = await supabaseAdmin
+        .from('projects')
+        .select('id, project_key, name, address, city, state, status, project_type, beds, baths, livable_sf, total_sf, company_id, created_at, updated_at, phases(id, name, status, progress, start_date, end_date, sort_order)')
+        .in('id', projectIds)
+        .order('created_at', { ascending: false });
+      if(error) return res.status(400).json({ error: error.message });
+
+      // A contractor's "client" is the BUILDER, not the homeowner. The same sub
+      // can be working for several builders at once, so whose job this is
+      // matters to them; who owns the house is the builder's business and is
+      // deliberately not sent.
+      //
+      // Wrapped on its own: if these lookups fail the contractor still gets
+      // their projects without contact details, rather than an error where a
+      // task list should be.
+      try {
+        const companyIds = [...new Set((data||[]).map(p => p.company_id).filter(Boolean))];
+        if(companyIds.length){
+          const { data: companies } = await supabaseAdmin
+            .from('companies').select('id, name, phone').in('id', companyIds);
+          const byCompany = {};
+          (companies||[]).forEach(c => { byCompany[c.id] = c; });
+          (data||[]).forEach(p => {
+            const c = byCompany[p.company_id];
+            if(c) p.builder = { name: c.name || '', phone: c.phone || '' };
+          });
+        }
+
+        // The assigned PM, so a sub on site has someone to call. Earliest
+        // assignment wins when a project has more than one.
+        const { data: pmRows } = await supabaseAdmin
+          .from('pm_assignments')
+          .select('project_id, user_id, assigned_at')
+          .in('project_id', projectIds)
+          .order('assigned_at', { ascending: true });
+        const pmUserIds = [...new Set((pmRows||[]).map(r => r.user_id).filter(Boolean))];
+        if(pmUserIds.length){
+          const { data: pmUsers } = await supabaseAdmin
+            .from('users').select('id, first_name, last_name, phone').in('id', pmUserIds);
+          const byUser = {};
+          (pmUsers||[]).forEach(u => { byUser[u.id] = u; });
+          // Compare assigned_at rather than trusting row order. The query asks
+          // for it ascending, but "earliest wins" is the rule and the rule
+          // should not depend on the ordering surviving the round trip.
+          const firstPmFor = {}, firstPmAt = {};
+          (pmRows||[]).forEach(r => {
+            if(!r.project_id || !r.user_id) return;
+            const at = r.assigned_at || '';
+            if(firstPmFor[r.project_id] === undefined || at < firstPmAt[r.project_id]){
+              firstPmFor[r.project_id] = r.user_id;
+              firstPmAt[r.project_id]  = at;
+            }
+          });
+          (data||[]).forEach(p => {
+            const u = byUser[firstPmFor[p.id]];
+            if(!u) return;
+            const name = [u.first_name, u.last_name].filter(Boolean).join(' ').trim();
+            if(name || u.phone) p.pm = { name: name, phone: u.phone || '' };
+          });
+        }
+      } catch(e){
+        console.log('[projects] contractor contact lookup failed:', e && e.message);
+      }
+
+      return res.json(data);
+    }
+
+    // Client: only return linked projects
+    if(role === 'client'){
+      const { data: linked } = await supabaseAdmin
+        .from('project_clients')
+        .select('project_id')
+        .eq('user_id', req.userId);
+      const projectIds = (linked||[]).map(l => l.project_id);
+      if(!projectIds.length) return res.json([]);
+      const { data, error } = await supabaseAdmin
+        .from('projects')
+        .select('id, project_key, name, address, city, state, status, project_type, beds, baths, livable_sf, total_sf, group_id, created_at, updated_at, phases(id, name, status, progress, start_date, end_date, sort_order), budget_configs(total_budget, build_budget)')
+        .in('id', projectIds)
+        .order('created_at', { ascending: false });
+      if(error) return res.status(400).json({ error: error.message });
+      // Attach group names
+      const cGroupIds = [...new Set((data||[]).map(p => p.group_id).filter(Boolean))];
+      if(cGroupIds.length){
+        const { data: cGroups } = await supabaseAdmin.from('lot_groups').select('id, name, client').in('id', cGroupIds);
+        const cMap = {};
+        (cGroups||[]).forEach(g => { cMap[g.id] = g; });
+        (data||[]).forEach(p => { if(p.group_id && cMap[p.group_id]){ p.group_name = cMap[p.group_id].name; p.group_client = cMap[p.group_id].client; } });
+      }
+      return res.json(data);
+    }
+
+    // PM: only projects assigned to them via pm_assignments
+    if(req.userRole === 'pm'){
+      const { data: pmRows } = await supabaseAdmin
+        .from('pm_assignments')
+        .select('project_id')
+        .eq('user_id', req.userId);
+      const pmProjectIds = [...new Set((pmRows||[]).map(r => r.project_id).filter(Boolean))];
+      if(!pmProjectIds.length) return res.json([]);
+      const { data: pmData, error: pmErr } = await supabaseAdmin
+        .from('projects')
+        .select('id, project_key, name, address, city, state, status, project_type, beds, baths, livable_sf, total_sf, group_id, created_at, updated_at, phases(id, name, status, progress, start_date, end_date, sort_order), budget_configs(total_budget, build_budget)')
+        .in('id', pmProjectIds)
+        .eq('company_id', req.companyId)
+        .order('created_at', { ascending: false });
+      if(pmErr) return res.status(400).json({ error: pmErr.message });
+      const pmGroupIds = [...new Set((pmData||[]).map(p => p.group_id).filter(Boolean))];
+      if(pmGroupIds.length){
+        const { data: pmGroups } = await supabaseAdmin.from('lot_groups').select('id, name, client').in('id', pmGroupIds);
+        const pmMap = {}; (pmGroups||[]).forEach(g => { pmMap[g.id] = g; });
+        (pmData||[]).forEach(p => { if(p.group_id && pmMap[p.group_id]){ p.group_name = pmMap[p.group_id].name; p.group_client = pmMap[p.group_id].client; } });
+      }
+      return res.json(pmData);
+    }
+
+    // Builder/Owner: return all company projects
+    const { data, error } = await req.db
+      .from('projects')
+      .select('id, project_key, name, address, city, state, status, project_type, beds, baths, livable_sf, total_sf, group_id, created_at, updated_at, phases(id, name, status, progress, start_date, end_date, sort_order), budget_configs(total_budget, build_budget)')
+      .eq('company_id', req.companyId)
+      .order('created_at', { ascending: false });
+    if(error) return res.status(400).json({ error: error.message });
+
+    // Attach group names for grouped projects
+    const groupIds = [...new Set((data||[]).map(p => p.group_id).filter(Boolean))];
+    if(groupIds.length){
+      const { data: groups } = await supabaseAdmin.from('lot_groups').select('id, name, client').in('id', groupIds);
+      const groupMap = {};
+      (groups||[]).forEach(g => { groupMap[g.id] = g; });
+      (data||[]).forEach(p => { if(p.group_id && groupMap[p.group_id]){ p.group_name = groupMap[p.group_id].name; p.group_client = groupMap[p.group_id].client; } });
+    }
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// GET /projects/groups — lot groups with members
+router.get('/groups', requireAuth, async (req, res) => {
+  const { data, error } = await req.db
+    .from('lot_groups')
+    .select(`
+      id, name, area, client, budget_per_lot, created_at,
+      build_phases(id, name, sort_order, planned_start, planned_end, status, notes),
+      lot_group_members(
+        id, lot_name, lot_number, status, progress, budget, address, sort_order,
+        build_phase_id,
+        project_id,
+        projects(id, name, status, phases(status, progress, days))
+      )
+    `)
+    .eq('company_id', req.companyId)
+    .order('created_at', { ascending: false });
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.json(data);
+});
+
+// ===========================================================================
+// BUILD PHASES
+//
+// A build phase is a set of LOTS released together - Phase 1 is lots 1-10.
+// NOT the same thing as `phases`, which is construction stages (framing,
+// roofing) inside one project. Two concepts, two names, on purpose.
+//
+// These routes are declared here, after GET /groups and before GET /:id.
+// Express matches in declaration order, so anything after /:id would have
+// the literal "groups" captured as an id instead.
+// ===========================================================================
+
+// Every build-phase route confirms the group belongs to the caller's company.
+// The older group routes don't (F3/F4) - not fixed here, not repeated either.
+async function groupInCompany(groupId, companyId){
+  const { data } = await supabaseAdmin
+    .from('lot_groups').select('id')
+    .eq('id', groupId).eq('company_id', companyId).maybeSingle();
+  return !!data;
+}
+
+// DELETE /projects/groups/:groupId - remove an empty lot group
+//
+// Refuses while the group still has lots. Deleting a subdivision should take
+// as many deliberate steps as it took to build one, and `deleteGroup()` in the
+// dashboard has only ever edited localStorage - it would report success and
+// change nothing on the server.
+//
+// Build phases go with the group: build_phases.group_id is ON DELETE CASCADE,
+// and a build phase without its group means nothing.
+router.delete('/groups/:groupId', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { data: members, error: memErr } = await supabaseAdmin
+      .from('lot_group_members').select('id').eq('group_id', req.params.groupId);
+    if(memErr) return res.status(400).json({ error: memErr.message });
+    if((members||[]).length){
+      return res.status(409).json({
+        error: 'This group still has ' + members.length + ' lot(s). Remove them first.'
+      });
+    }
+    const { error } = await supabaseAdmin
+      .from('lot_groups').delete().eq('id', req.params.groupId);
+    if(error) return res.status(400).json({ error: error.message });
+    res.json({ success: true });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// GET /projects/groups/:groupId/build-phases
+router.get('/groups/:groupId/build-phases', requireAuth, async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { data, error } = await supabaseAdmin
+      .from('build_phases').select('*')
+      .eq('group_id', req.params.groupId)
+      .order('sort_order', { ascending: true });
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// POST /projects/groups/:groupId/build-phases
+router.post('/groups/:groupId/build-phases', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { name, planned_start, planned_end, status, notes } = req.body;
+    if(!name) return res.status(400).json({ error: 'Build phase name is required' });
+
+    const { data: existing } = await supabaseAdmin
+      .from('build_phases').select('sort_order').eq('group_id', req.params.groupId);
+    const nextSort = (existing||[]).reduce((m,x)=>Math.max(m, x.sort_order||0), -1) + 1;
+
+    const { data, error } = await supabaseAdmin
+      .from('build_phases')
+      .insert({
+        group_id:      req.params.groupId,
+        name:          name,
+        sort_order:    nextSort,
+        planned_start: planned_start || null,
+        planned_end:   planned_end   || null,
+        status:        status || 'planning',
+        notes:         notes  || null,
+      })
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.status(201).json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /projects/groups/:groupId/build-phases/:id
+router.put('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    // planned_start / planned_end are a BASELINE. They are set deliberately and
+    // do NOT track actual dates - the gap between them and the lots' real dates
+    // is the slip, which is the whole point of the Gantt.
+    const allowed = ['name','sort_order','planned_start','planned_end','status','notes'];
+    const updates = {};
+    for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
+    if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    const { data, error } = await supabaseAdmin
+      .from('build_phases').update(updates)
+      .eq('id', req.params.id)
+      .eq('group_id', req.params.groupId)
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// DELETE /projects/groups/:groupId/build-phases/:id
+// Lots are UNASSIGNED, never deleted: build_phase_id is ON DELETE SET NULL.
+router.delete('/groups/:groupId/build-phases/:id', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const { error } = await supabaseAdmin
+      .from('build_phases').delete()
+      .eq('id', req.params.id)
+      .eq('group_id', req.params.groupId);
+    if(error) return res.status(400).json({ error: error.message });
+    res.json({ success: true });
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// PUT /projects/groups/:groupId/lots/:memberId - update one lot row
+//
+// Keyed by lot_group_members.id, NOT project_id. The DELETE route further down
+// is keyed by project_id, which only works while every lot has a project. An
+// unstarted lot does not, and that is the point of this work.
+router.put('/groups/:groupId/lots/:memberId', requireAuth, requireRole('owner','builder','pm'), async (req, res) => {
+  try {
+    if(!await groupInCompany(req.params.groupId, req.companyId)){
+      return res.status(404).json({ error: 'Group not found' });
+    }
+    const allowed = ['build_phase_id','lot_name','lot_number','address','budget','sort_order','status'];
+    const updates = {};
+    for(const k of allowed){ if(k in req.body) updates[k] = req.body[k]; }
+    if(!Object.keys(updates).length) return res.status(400).json({ error: 'Nothing to update' });
+
+    // A lot may only be assigned to a build phase in its OWN group.
+    if(updates.build_phase_id){
+      const { data: bp } = await supabaseAdmin
+        .from('build_phases').select('id')
+        .eq('id', updates.build_phase_id)
+        .eq('group_id', req.params.groupId).maybeSingle();
+      if(!bp) return res.status(400).json({ error: 'That build phase is not in this group' });
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from('lot_group_members').update(updates)
+      .eq('id', req.params.memberId)
+      .eq('group_id', req.params.groupId)
+      .select().single();
+    if(error) return res.status(400).json({ error: error.message });
+    res.json(data);
+  } catch(e){ res.status(500).json({ error: e.message }); }
+});
+
+// POST /projects/groups — create a new lot group
+router.post('/groups', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { name, area, client, budget_per_lot, lots } = req.body;
+  if(!name) return res.status(400).json({ error: 'Group name is required' });
+
+  // Create the group
+  const { data: group, error: groupErr } = await supabaseAdmin
+    .from('lot_groups')
+    .insert({ name, area, client, budget_per_lot: budget_per_lot||0, company_id: req.companyId })
+    .select()
+    .single();
+
+  if(groupErr) return res.status(400).json({ error: groupErr.message });
+
+  // Create individual lot projects and group members
+  if(lots && lots.length) {
+    for(let i=0; i<lots.length; i++) {
+      const lot = lots[i];
+      // Create the project
+      const { data: proj, error: projErr } = await supabaseAdmin
+        .from('projects')
+        .insert({
+          company_id:   req.companyId,
+          name:         lot.name || `Lot ${i+1}`,
+          address:      lot.address || '',
+          status:       'planning',
+          created_by:   req.userId,
+          group_id:     group.id,
+        })
+        .select()
+        .single();
+      if(projErr) continue;
+
+      // Link to group
+      await supabaseAdmin.from('lot_group_members').insert({
+        group_id:   group.id,
+        project_id: proj.id,
+        lot_name:   lot.name || `Lot ${i+1}`,
+        lot_number: i+1,
+        status:     'planning',
+        budget:     lot.budget || budget_per_lot || 0,
+        sort_order: i,
+      });
+    }
+  }
+
+  const { data: full } = await supabaseAdmin
+    .from('lot_groups')
+    .select(`id, name, area, client, budget_per_lot, lot_group_members(*)`)
+    .eq('id', group.id)
+    .single();
+
+  res.status(201).json(full);
+});
+
+// POST /projects/groups/:groupId/client — assign a client to an entire lot group (all member projects)
+router.post('/groups/:groupId/client', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { client_name, email, phone } = req.body;
+  if(!client_name) return res.status(400).json({ error: 'Client name required' });
+
+  // Look up the client user by email
+  let userId = null;
+  if(email){
+    const { data: userRow } = await supabaseAdmin
+      .from('users').select('id').eq('email', email).eq('role','client').maybeSingle();
+    userId = userRow ? userRow.id : null;
+  }
+
+  // Get all member projects of this group
+  const { data: members, error: memErr } = await supabaseAdmin
+    .from('lot_group_members').select('project_id').eq('group_id', req.params.groupId);
+  if(memErr) return res.status(400).json({ error: memErr.message });
+
+  const projectIds = (members||[]).map(m => m.project_id).filter(Boolean);
+
+  // Link the client to every project in the group (dedup by email per project)
+  for(const pid of projectIds){
+    const { data: existing } = await supabaseAdmin
+      .from('project_clients').select('id').eq('project_id', pid).eq('email', email||'').maybeSingle();
+    if(existing){
+      await supabaseAdmin.from('project_clients')
+        .update({ client_name, phone, user_id: userId }).eq('id', existing.id);
+    } else {
+      await supabaseAdmin.from('project_clients')
+        .insert({ project_id: pid, client_name, email, phone, user_id: userId });
+    }
+  }
+
+  // Store client name on the group for display
+  await supabaseAdmin.from('lot_groups').update({ client: client_name }).eq('id', req.params.groupId);
+
+  res.json({ success: true, linked_projects: projectIds.length });
+});
+
+// POST /projects/groups/:groupId/lots — add a new lot (project) to an existing group
+router.post('/groups/:groupId/lots', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const gid = req.params.groupId;
+  const { data: group, error: gErr } = await supabaseAdmin
+    .from('lot_groups').select('id, area, budget_per_lot').eq('id', gid).single();
+  if(gErr || !group) return res.status(404).json({ error: 'Group not found' });
+
+  // Determine next lot number
+  const { data: members } = await supabaseAdmin
+    .from('lot_group_members').select('lot_number').eq('group_id', gid);
+  const nextNum = (members||[]).reduce((m,x)=>Math.max(m, x.lot_number||0), 0) + 1;
+  const lotName = req.body.name || ('Lot ' + nextNum);
+  const address = req.body.address || (group.area ? `Lot ${nextNum} — ${group.area}` : `Lot ${nextNum}`);
+
+  // Create the project
+  const { data: proj, error: pErr } = await supabaseAdmin
+    .from('projects')
+    .insert({ company_id: req.companyId, name: lotName, address, status: 'planning', created_by: req.userId, group_id: gid })
+    .select().single();
+  if(pErr) return res.status(400).json({ error: pErr.message });
+
+  // Link to group
+  await supabaseAdmin.from('lot_group_members').insert({
+    group_id: gid, project_id: proj.id, lot_name: lotName, lot_number: nextNum,
+    status: 'planning', budget: req.body.budget || group.budget_per_lot || 0, sort_order: nextNum - 1,
+  });
+
+  // Inherit the group's existing client links: any client linked to other lots in this group
+  // should also be linked to this new lot.
+  const { data: siblingMembers } = await supabaseAdmin
+    .from('lot_group_members').select('project_id').eq('group_id', gid).neq('project_id', proj.id);
+  const siblingIds = (siblingMembers||[]).map(m => m.project_id).filter(Boolean);
+  if(siblingIds.length){
+    const { data: clientLinks } = await supabaseAdmin
+      .from('project_clients').select('client_name, email, phone, user_id').in('project_id', siblingIds);
+    // Dedup by email so we don't double-link the same client
+    const seen = new Set();
+    const uniqueClients = [];
+    (clientLinks||[]).forEach(c => {
+      const key = (c.email||'') + '|' + (c.user_id||'');
+      if(!seen.has(key)){ seen.add(key); uniqueClients.push(c); }
+    });
+    for(const c of uniqueClients){
+      await supabaseAdmin.from('project_clients').insert({
+        project_id: proj.id, client_name: c.client_name, email: c.email, phone: c.phone, user_id: c.user_id,
+      });
+    }
+  }
+
+  res.status(201).json({ success: true, project: proj });
+});
+
+// PUT /projects/groups/:groupId — update group name/area/client/budget
+router.put('/groups/:groupId', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { name, area, client, budget_per_lot } = req.body;
+  const updates = {};
+  if(name !== undefined) updates.name = name;
+  if(area !== undefined) updates.area = area;
+  if(client !== undefined) updates.client = client;
+  if(budget_per_lot !== undefined) updates.budget_per_lot = budget_per_lot;
+  const { data, error } = await supabaseAdmin
+    .from('lot_groups').update(updates).eq('id', req.params.groupId).select().single();
+  if(error) return res.status(400).json({ error: error.message });
+  res.json(data);
+});
+
+// DELETE /projects/groups/:groupId/lots/:projectId — remove a lot from a group (deletes the project)
+router.delete('/groups/:groupId/lots/:projectId', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { groupId, projectId } = req.params;
+  await supabaseAdmin.from('lot_group_members').delete().eq('group_id', groupId).eq('project_id', projectId);
+  await supabaseAdmin.from('project_clients').delete().eq('project_id', projectId);
+  await supabaseAdmin.from('projects').delete().eq('id', projectId);
+  res.json({ success: true });
+});
+
+// GET /projects/:id
+router.get('/:id', requireAuth, requireProjectAccess, async (req, res) => {
+  const { data, error } = await req.db
+    .from('projects')
+    .select('*')
+    .eq('id', req.params.id)
+    .single();
+
+  if(error) return res.status(404).json({ error: 'Project not found' });
+  res.json(data);
+});
+
+// POST /projects
+router.post('/', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { name, address, city, state, zip, county, project_type, notes } = req.body;
+  if(!name) return res.status(400).json({ error: 'Project name is required' });
+
+  const { data, error } = await supabaseAdmin
+    .from('projects')
+    .insert({
+      company_id: req.companyId,
+      name, address, city, state, zip, county, project_type, notes,
+      created_by: req.userId,
+    })
+    .select()
+    .single();
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.status(201).json(data);
+});
+
+// PUT /projects/:id — update project info
+router.put('/:id', requireAuth, requireRole('owner','builder','pm'), requireProjectAccess, async (req, res) => {
+  const allowed = ['name','address','city','state','zip','county','neighborhood',
+    'status','project_type','beds','baths','livable_sf','total_sf','lot_area',
+    'site_width','site_depth','lot','block','zoning_district','coverage_ratio',
+    'front_setback','rear_setback','side_setback','max_height','notes','schedule_start_date',
+    'client_2_name','client_2_email'];
+  const updates = {};
+  allowed.forEach(k => { if(req.body[k] !== undefined) updates[k] = req.body[k]; });
+  updates.updated_at = new Date().toISOString();
+
+  const { data, error } = await supabaseAdmin
+    .from('projects')
+    .update(updates)
+    .eq('id', req.params.id)
+    .eq('company_id', req.companyId)
+    .select()
+    .single();
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.json(data);
+});
+
+// DELETE /projects/:id
+router.delete('/:id', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { error } = await supabaseAdmin
+    .from('projects')
+    .delete()
+    .eq('id', req.params.id)
+    .eq('company_id', req.companyId);
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.json({ success: true });
+});
+
+// GET /projects/:id/clients — clients linked to project
+router.get('/:id/clients', requireAuth, requireRole('owner','builder','pm'), requireProjectAccess, async (req, res) => {
+  const { data, error } = await req.db
+    .from('project_clients')
+    .select('*')
+    .eq('project_id', req.params.id);
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.json(data);
+});
+
+// POST /projects/:id/clients — link a client to a project
+router.post('/:id/clients', requireAuth, requireRole('owner','builder'), async (req, res) => {
+  const { client_name, email, phone } = req.body;
+  if(!client_name) return res.status(400).json({ error: 'Client name required' });
+
+  // Look up the client user by email so portal access (requireProjectAccess) works
+  let userId = null;
+  if(email){
+    const { data: userRow } = await supabaseAdmin
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .eq('role', 'client')
+      .maybeSingle();
+    userId = userRow ? userRow.id : null;
+  }
+
+  // Dedup: if this client (by email) is already linked to the project, update instead of inserting
+  let existing = null;
+  if(email){
+    const { data: existRow } = await supabaseAdmin
+      .from('project_clients')
+      .select('id')
+      .eq('project_id', req.params.id)
+      .eq('email', email)
+      .maybeSingle();
+    existing = existRow;
+  }
+
+  if(existing){
+    const { data, error } = await supabaseAdmin
+      .from('project_clients')
+      .update({ client_name, phone, user_id: userId })
+      .eq('id', existing.id)
+      .select()
+      .single();
+    if(error) return res.status(400).json({ error: error.message });
+    return res.json(data);
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from('project_clients')
+    .insert({ project_id: req.params.id, client_name, email, phone, user_id: userId })
+    .select()
+    .single();
+
+  if(error) return res.status(400).json({ error: error.message });
+  res.status(201).json(data);
+});
+
+module.exports = router;
