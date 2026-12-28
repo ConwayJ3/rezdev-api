@@ -151,7 +151,7 @@ router.delete('/coverage', requireAuth, requireRole('owner','builder'), async (r
 
 const CREW_SELECT =
   'id, group_id, project_id, contractor_id, worker_name, worker_id_last4, ' +
-  'crew_label, preferred_language, default_classification_id, pay_basis, is_apprentice, ' +
+  'crew_label, preferred_language, default_classification_id, pay_basis, tax_status, is_apprentice, ' +
   'apprentice_program, added_at, removed_at, note, ' +
   'contractors(id, company_name, trade), ' +
   'wage_classifications(id, title, base_rate, fringe_rate)';
@@ -184,6 +184,7 @@ router.get('/crew', requireAuth, requireRole('owner','builder','pm'), async (req
 function cleanWorker(body){
   const lang  = String(body.preferred_language || 'en').toLowerCase();
   const basis = String(body.pay_basis || 'hourly').toLowerCase();
+  const tax   = String(body.tax_status || '').toLowerCase();
   const last4 = String(body.worker_id_last4 == null ? '' : body.worker_id_last4).trim();
   return {
     worker_name:        String(body.worker_name == null ? '' : body.worker_name).trim().slice(0, 160),
@@ -193,6 +194,9 @@ function cleanWorker(body){
     crew_label:         String(body.crew_label || '').trim().slice(0, 80) || null,
     preferred_language: ['en','es'].includes(lang) ? lang : 'en',
     pay_basis:          ['hourly','salary','piece'].includes(basis) ? basis : 'hourly',
+    // null means nobody has said yet, which is NOT the same as W-2 and must
+    // not be silently defaulted into it.
+    tax_status:         ['w2','1099'].includes(tax) ? tax : null,
     is_apprentice:      body.is_apprentice === true,
     apprentice_program: String(body.apprentice_program || '').trim().slice(0, 200) || null,
     default_classification_id: body.default_classification_id || null,
