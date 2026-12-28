@@ -43,6 +43,7 @@ const authLimiter = rateLimit({
 });
 
 app.use('/auth', authLimiter);
+const { siteRouter, publicSiteRouter } = require('./routes/siteAccess');
 const signwellRouter = require('./routes/signwell');
 const contractTemplateRoutes = require('./routes/contractTemplates');
 const driveRouter    = require('./routes/drive');
@@ -100,6 +101,19 @@ app.use('/projects/:projectId/contractors',    pContractorRouter);
 app.use('/projects/:projectId/lien-waivers',  lienRouter);
 app.use('/rfps',                              myRfpRouter);
 app.use('/rfp',                               publicRfpRouter);
+// A whole crew arriving together shares one site WiFi address, so this cannot
+// be tight - but it is a public write endpoint and the general 500/15min is
+// meant for a logged-in session, not an open door.
+const scanLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  message: { error: 'Too many sign-in attempts from this network. Wait a few minutes.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use('/site', scanLimiter);
+app.use('/site',                              publicSiteRouter);
+app.use('/site-access',                       siteRouter);
 app.use('/pm-templates',                      tmplRouter);
 app.use('/lead-items',                        leadRouter);
 app.use('/integrations/quickbooks',           require('./routes/quickbooks'));
